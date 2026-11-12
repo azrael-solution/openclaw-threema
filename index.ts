@@ -12,6 +12,7 @@ const { decodeUTF8 } = naclUtil;
 import * as fs from "fs";
 import * as path from "path";
 import { spawnSync } from "child_process";
+import * as os from "os";
 import * as crypto from "crypto";
 import * as dns from "node:dns/promises";
 import { markdownToThreema } from "./markdown-to-threema.js";
@@ -547,8 +548,17 @@ class ThreemaClient {
     const recipientPubKey = await this.getPublicKey(to);
 
     // Read the file
-    const fileData = fs.readFileSync(filePath);
-    const fileName = path.basename(filePath);
+    let fileData: Buffer = fs.readFileSync(filePath);
+    let fileName = path.basename(filePath);
+    if (/^audio\//i.test(mimeType)) {
+      // 0.7.7: MP3 & co. -> AAC/M4A so Threema Desktop/Web can play it
+      const v = toThreemaVoiceAudio(fileData, mimeType);
+      if (v.converted) {
+        fileData = v.buffer;
+        mimeType = v.mimeType;
+        fileName = fileName.replace(/\.[^.]+$/, "") + ".m4a";
+      }
+    }
     const fileSize = fileData.length;
 
     // Generate random symmetric key for file encryption
@@ -681,6 +691,11 @@ class ThreemaClient {
     }
 
     const recipientPubKey = await this.getPublicKey(to);
+
+    // 0.7.7: MP3 & co. -> AAC/M4A so Threema Desktop/Web can play the voice note
+    const voice = toThreemaVoiceAudio(audioBuffer, mimeType);
+    audioBuffer = voice.buffer;
+    mimeType = voice.mimeType;
 
     // Generate random symmetric key for file encryption
     const fileKey = nacl.randomBytes(32);
@@ -1544,6 +1559,45 @@ function normalizeThreemaTarget(raw: string): string {
   return normalized;
 }
 
+// ============================================================================
+// Voice audio normalisation (0.7.7)
+// ============================================================================
+// Threema Desktop/Web play voice messages only in the formats the phone apps
+// record (iOS: audio/m4a|mp4, Android: audio/ogg; see threema-web src/services/mime.ts).
+// TTS providers such as ElevenLabs deliver MP3; the phone plays it, Desktop/Web
+// shows 0:00/0:00. Transcode other audio to AAC/M4A via ffmpeg; on any failure
+// fall back to the original bytes (no regression).
+const THREEMA_VOICE_MIME_OK = new Set(["audio/aac", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/ogg"]);
+
+export function toThreemaVoiceAudio(
+  input: Buffer,
+  mimeType: string
+): { buffer: Buffer; mimeType: string; converted: boolean } {
+  const mt = (mimeType || "").toLowerCase();
+  if (!mt.startsWith("audio/") || THREEMA_VOICE_MIME_OK.has(mt)) {
+    return { buffer: input, mimeType, converted: false };
+  }
+  let dir: string | undefined;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "threema-voice-"));
+    const out = path.join(dir, "voice.m4a");
+    const r = spawnSync(
+      "ffmpeg",
+      ["-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0",
+       "-vn", "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-movflags", "+faststart", out],
+      { input, timeout: 30_000, maxBuffer: 1024 * 1024 }
+    );
+    if (r.status === 0 && fs.existsSync(out) && fs.statSync(out).size > 0) {
+      return { buffer: fs.readFileSync(out), mimeType: "audio/mp4", converted: true };
+    }
+    return { buffer: input, mimeType, converted: false };
+  } catch {
+    return { buffer: input, mimeType, converted: false };
+  } finally {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  }
+}
+
 /**
  * Get MIME type from file extension
  */
@@ -2403,7 +2457,7 @@ async function queueInboundForCoalescing(
 
 export const id = "threema";
 export const name = "Threema Gateway";
-export const version = "0.7.6";
+export const version = "0.7.7";
 export const description =
   "Threema messaging channel via Threema Gateway API (E2E encrypted, with media support)";
 

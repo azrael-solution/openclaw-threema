@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.7 (2026-11-11)
+
+- **Voice notes playable in Threema Desktop/Web:** audio that is not already AAC/M4A/OGG (e.g. MP3 from ElevenLabs TTS) is transcoded to AAC/M4A (64 kbit/s mono, `audio/mp4`, `voice.m4a`) via `ffmpeg` before sending, in both `sendVoiceNote` and `sendFileE2E`. Threema Desktop/Web only play the formats the phone apps record and showed 0:00/0:00 for MP3. If `ffmpeg` is missing or fails, the original file is sent unchanged.
+- Tested against OpenClaw 2026.9.37.
+
 ## 0.7.6 (2026-10-09)
 
 - **Heartbeat wake:** use the canonical `api.runtime.system.requestHeartbeat({ source: "other", intent: "event", reason: "threema-inbound" })`. The deprecated `requestHeartbeatNow` alias (`plugin-runtime-api-compat-aliases`, removeAfter 2026-10-01) is kept only as a fallback, followed by the HTTP `/hooks/wake` fallback.
