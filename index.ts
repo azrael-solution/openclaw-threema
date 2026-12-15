@@ -2316,7 +2316,7 @@ const pendingPerSender = new Map<string, PendingInbound>();
 const queuedPerSender = new Map<string, PendingInbound>();
 let _globalLogger: any = null;
 
-function mergeCoalescedParts(parts: CoalescePart[]): { mergedText: string; primaryFileMsg?: ThreemaFileMessage; primaryMediaPath?: string; primaryMimeType?: string } {
+function mergeCoalescedParts(parts: CoalescePart[]): { mergedText: string; partsCount: number; primaryFileMsg?: ThreemaFileMessage; primaryMediaPath?: string; primaryMimeType?: string } {
   const texts = parts.filter((p) => p.kind === "text");
   const files = parts.filter((p) => p.kind === "file");
   let mergedText = "";
@@ -2347,7 +2347,7 @@ function mergeCoalescedParts(parts: CoalescePart[]): { mergedText: string; prima
     mergedText = texts.map((p) => p.text).join("\n\n");
   }
 
-  return { mergedText, primaryFileMsg, primaryMediaPath, primaryMimeType };
+  return { mergedText, partsCount: parts.length, primaryFileMsg, primaryMediaPath, primaryMimeType };
 }
 
 async function triggerFlush(
@@ -2457,7 +2457,7 @@ async function queueInboundForCoalescing(
 
 export const id = "threema";
 export const name = "Threema Gateway";
-export const version = "0.7.7";
+export const version = "0.7.8";
 export const description =
   "Threema messaging channel via Threema Gateway API (E2E encrypted, with media support)";
 
@@ -2474,10 +2474,7 @@ export default function register(api: any) {
     const threemaCfg = getThreemaConfig(config);
     const runtime = api.runtime;
 
-    // Store runtime reference for wakeAgent() (requestHeartbeat, 0.7.6)
-    _runtimeApi = runtime;
-
-    api.logger?.info?.(`Threema wake API: requestHeartbeat=${typeof runtime?.system?.requestHeartbeat} requestHeartbeatNow=${typeof runtime?.system?.requestHeartbeatNow}`);
+    api.logger?.info?.("Threema inbound failure policy: fail-closed (no automatic retry, no system-event fallback)");
 
     // Register the channel plugin
     api.registerChannel({ plugin: threemaChannel });
@@ -2635,6 +2632,7 @@ export default function register(api: any) {
                 // Dispatch through the proper Channel Inbound Pipeline
                 // This enables slash-command parsing (/status, /compact, etc.)
                 const channelRuntime = runtime?.channel;
+                let replyDeliveryAttempts = 0;
                 if (channelRuntime?.routing?.resolveAgentRoute && channelRuntime?.reply?.finalizeInboundContext && channelRuntime?.reply?.dispatchReplyWithBufferedBlockDispatcher) {
                   try {
                     // Use the read-only runtime config snapshot. loadConfig() is
@@ -2696,6 +2694,7 @@ export default function register(api: any) {
                   cfg: currentCfg,
                   dispatcherOptions: {
                     deliver: async (payload: any) => {
+                      replyDeliveryAttempts++;
                       // Check if reply contains audio that should be sent as voice note
                       const isAudioAsVoice = payload.audioAsVoice === true && payload.mediaUrl;
                       
@@ -2816,44 +2815,27 @@ export default function register(api: any) {
                 });
                 api.logger?.info?.("Threema message dispatched via Channel Inbound Pipeline");
                   } catch (pipelineErr: any) {
-                    api.logger?.error?.(`Threema inbound pipeline error: ${pipelineErr.message}`);
-                    // Fallback to enqueueSystemEvent if pipeline fails
-                    const enqueue = runtime?.system?.enqueueSystemEvent;
-                    if (enqueue) {
-                      const envelope = `[Threema message from ${senderLabel} (${from})]\n${merged.mergedText}`;
-                      enqueue(envelope, {
-                        sessionKey: "agent:main:main",
-                        deliveryContext: {
-                          channel: "threema",
-                          to: from,
-                          from: from,
-                          accountId: "default",
-                        },
-                      });
-                      api.logger?.info?.("Threema message dispatched via enqueueSystemEvent (fallback)");
-                      wakeAgent(config);
-                    }
+                    // Fail closed: the pipeline outcome is uncertain (the agent may
+                    // already have run or delivered part of a reply). No automatic
+                    // re-execution, no system-event fallback, no wake.
+                    await failInboundClosed(api, client, {
+                      kind: "text",
+                      reason: `pipeline error: ${pipelineErr?.message ?? pipelineErr}`,
+                      parts: merged.partsCount,
+                      from,
+                      replyDeliveryAttempts,
+                    });
                   }
                 } else {
-                  // Fallback: use enqueueSystemEvent if channel runtime not available
-                  api.logger?.warn?.("Channel inbound pipeline not available, falling back to enqueueSystemEvent");
-                  const enqueue = runtime?.system?.enqueueSystemEvent;
-                  if (enqueue) {
-                    const envelope = `[Threema message from ${senderLabel} (${from})]\n${merged.mergedText}`;
-                    enqueue(envelope, {
-                      sessionKey: "agent:main:main",
-                      deliveryContext: {
-                        channel: "threema",
-                        to: from,
-                        from: from,
-                        accountId: "default",
-                      },
-                    });
-                    api.logger?.info?.("Threema message dispatched via enqueueSystemEvent (legacy)");
-                    wakeAgent(config);
-                  } else {
-                    api.logger?.warn?.("Neither channel pipeline nor enqueueSystemEvent available");
-                  }
+                  // Unsupported host (no channel inbound pipeline): refuse instead
+                  // of queueing the message into an unrelated session.
+                  await failInboundClosed(api, client, {
+                    kind: "text",
+                    reason: "channel inbound pipeline unavailable",
+                    parts: merged.partsCount,
+                    from,
+                    replyDeliveryAttempts: 0,
+                  });
                 }
               }
             );
@@ -2901,6 +2883,7 @@ export default function register(api: any) {
                 // session, runs the agent in-context, and lets us reply via
                 // dispatchReplyWithBufferedBlockDispatcher just like text.
                 const channelRuntime = runtime?.channel;
+                let replyDeliveryAttempts = 0;
                 if (channelRuntime?.routing?.resolveAgentRoute
                     && channelRuntime?.routing?.buildAgentSessionKey
                     && channelRuntime?.reply?.finalizeInboundContext
@@ -2975,6 +2958,7 @@ export default function register(api: any) {
                   cfg: currentCfg,
                   dispatcherOptions: {
                     deliver: async (payload: any) => {
+                      replyDeliveryAttempts++;
                       // Check if reply contains audio that should be sent as voice note
                       const isAudioAsVoice = payload.audioAsVoice === true && payload.mediaUrl;
                       
@@ -3093,44 +3077,25 @@ export default function register(api: any) {
                 });
                     api.logger?.info?.("Threema file message dispatched via Channel Inbound Pipeline");
                   } catch (pipelineErr: any) {
-                    api.logger?.error?.(`Threema file inbound pipeline error: ${pipelineErr.message}`);
-                    // Fallback: legacy enqueueSystemEvent so the file isn't lost.
-                    const enqueue = runtime?.system?.enqueueSystemEvent;
-                    if (enqueue) {
-                      enqueue(`[Threema file from ${senderLabel} (${from})]\n${fileBody}`, {
-                        sessionKey: "agent:main:main",
-                        deliveryContext: {
-                          channel: "threema",
-                          to: from,
-                          from: from,
-                          accountId: "default",
-                          mediaPath: merged.primaryMediaPath,
-                        },
-                      });
-                      api.logger?.info?.("Threema file message dispatched via enqueueSystemEvent (fallback)");
-                      wakeAgent(config);
-                    }
+                    // Fail closed (see text path). The saved file stays on disk.
+                    await failInboundClosed(api, client, {
+                      kind: "file",
+                      reason: `pipeline error: ${pipelineErr?.message ?? pipelineErr}`,
+                      parts: merged.partsCount,
+                      from,
+                      replyDeliveryAttempts,
+                      mediaSaved: !!merged.primaryMediaPath,
+                    });
                   }
                 } else {
-                  // Fallback for older OpenClaw runtimes that don't expose the
-                  // channel inbound pipeline.
-                  const enqueue = runtime?.system?.enqueueSystemEvent;
-                  if (enqueue) {
-                    enqueue(`[Threema file from ${senderLabel} (${from})]\n${fileBody}`, {
-                      sessionKey: "agent:main:main",
-                      deliveryContext: {
-                        channel: "threema",
-                        to: from,
-                        from: from,
-                        accountId: "default",
-                        mediaPath: merged.primaryMediaPath,
-                      },
-                    });
-                    api.logger?.info?.("Threema file message dispatched via enqueueSystemEvent (legacy)");
-                    wakeAgent(config);
-                  } else {
-                    api.logger?.warn?.("Threema file: neither channel pipeline nor enqueueSystemEvent available");
-                  }
+                  await failInboundClosed(api, client, {
+                    kind: "file",
+                    reason: "channel inbound pipeline unavailable",
+                    parts: merged.partsCount,
+                    from,
+                    replyDeliveryAttempts: 0,
+                    mediaSaved: !!merged.primaryMediaPath,
+                  });
                 }
               }
             );
@@ -3317,63 +3282,47 @@ export default function register(api: any) {
 }
 
 /**
- * Wake the agent to process new messages
+ * Inbound failure policy (plugin-only, fail closed).
+ *
+ * When the channel inbound pipeline throws, its outcome is uncertain: the agent
+ * may already have run and a reply may already have been (partly) delivered.
+ * Up to 0.7.7 the message was re-queued as a system event for agent:main:main
+ * plus a heartbeat/HTTP wake. That could execute it a second time in an
+ * unrelated session, and on hosts where system events are passive it only
+ * leaked the text into the next main-session turn. A session-bound
+ * alternative cannot be bound safely to the original session generation from
+ * a plugin. So the message is NOT retried and NOT re-routed. Instead:
+ *   - one error line in the gateway log (no message content),
+ *   - at most one fixed failure notice to the sender, only if no reply
+ *     delivery was attempted for this batch; a failed notice is logged and
+ *     never retried.
  */
-// Shared reference to runtime API — set during register(), used by wakeAgent()
-let _runtimeApi: any = null;
+const INBOUND_FAILURE_NOTICE =
+  "⚠️ Your last message could not be processed and was not retried automatically. If you do not get an answer, please send it again.";
 
-function wakeAgent(config: any) {
-  // 0.7.6: canonical requestHeartbeat({ source, intent, reason }) (2026.9.x+).
-  if (_runtimeApi?.system?.requestHeartbeat) {
-    try {
-      _runtimeApi.system.requestHeartbeat({
-        source: "other",
-        intent: "event",
-        reason: "threema-inbound",
-        sessionKey: "agent:main:main",
-      });
-      return;
-    } catch {}
+async function failInboundClosed(
+  api: any,
+  client: ThreemaClient,
+  info: { kind: "text" | "file"; reason: string; parts: number; from: string; replyDeliveryAttempts: number; mediaSaved?: boolean }
+): Promise<void> {
+  const media = info.kind === "file" ? ` mediaSaved=${!!info.mediaSaved}` : "";
+  api.logger?.error?.(
+    `Threema inbound ${info.kind} NOT processed: ${info.reason}; parts=${info.parts} replyDeliveryAttempts=${info.replyDeliveryAttempts}${media}; no automatic retry`
+  );
+  api.logger?.debug?.(`Threema inbound failure from=${info.from}`);
+  if (info.replyDeliveryAttempts > 0) {
+    api.logger?.warn?.(`Threema inbound ${info.kind}: reply delivery was already attempted; no failure notice`);
+    return;
   }
-  // Deprecated alias (removeAfter 2026-10-01) — kept for older hosts.
-  if (_runtimeApi?.system?.requestHeartbeatNow) {
-    try {
-      _runtimeApi.system.requestHeartbeatNow({ sessionKey: "agent:main:main" });
-      return;
-    } catch {}
+  try {
+    if (client.isE2EEnabled) {
+      await client.sendE2E(info.from, INBOUND_FAILURE_NOTICE);
+    } else {
+      await client.sendSimple(info.from, INBOUND_FAILURE_NOTICE);
+    }
+    api.logger?.warn?.(`Threema inbound ${info.kind}: failure notice sent (single attempt)`);
+  } catch (err: any) {
+    api.logger?.error?.(`Threema inbound ${info.kind}: failure notice not sent (${err?.message ?? err}); not retried`);
   }
-
-  // Fallback: HTTP wake call for older versions
-  const gatewayPort = config?.gateway?.port || 18789;
-  
-  let hooksToken: string | undefined = process.env.OPENCLAW_HOOKS_TOKEN;
-  
-  if (!hooksToken) {
-    try {
-      const rawConfig = JSON.parse(fs.readFileSync(
-        path.join(process.env.HOME || "/tmp", ".openclaw", "openclaw.json"), "utf8"
-      ));
-      hooksToken = rawConfig?.hooks?.token;
-    } catch {}
-  }
-  
-  if (!hooksToken) return;
-  
-  const wakeUrl = `http://127.0.0.1:${gatewayPort}/hooks/wake`;
-  const wakeBody = JSON.stringify({
-    text: "Threema message received",
-    mode: "now",
-  });
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "Authorization": `Bearer ${hooksToken}`,
-  };
-  
-  fetch(wakeUrl, { method: "POST", headers, body: wakeBody })
-    .then(res => {
-      // Don't log response body (log-redaction)
-      if (!res.ok) console.error(`[Threema] Wake failed: ${res.status}`);
-    })
-    .catch(err => console.error(`[Threema] Wake error: ${err.message}`));
 }
 

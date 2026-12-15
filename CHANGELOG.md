@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.8 (2026-12-14)
+
+### Changed
+
+- **Fail closed after inbound pipeline failures:** remove automatic inference fallback (system-event enqueue plus heartbeat wake). It could re-run an already processed message or route its text into an unrelated main session. No session-event replacement or OpenClaw core patch is included.
+- Remove HTTP /hooks/wake fallback and all hooks-token reads from environment/config. The normal channel inbound pipeline remains the only processing path; hosts without that pipeline refuse messages.
+- For a failed text/file batch, attempt one fixed English failure notice only if no reply delivery has yet been attempted. A failed notice is logged, never retried. After any reply attempt, suppress the notice and do not retry processing; a partial reply can remain.
+
+### Important limitations
+
+- The webhook may already have returned HTTP 200 and recorded the message ID before processing fails. Such a message (or every part of a coalesced batch) is not redelivered automatically: **send it again manually if no answer arrives**. The notice itself is not guaranteed to arrive.
+- Earlier decryption/key-lookup failures and detached/background batch failures outside the dispatcher retain their previous handling; they are not fixed or covered by the new notice.
+- This removes only this plugin's retry path, not core session-generation races or other plugins' behavior. No general OpenClaw core safety claim.
+- Peer range unchanged: openclaw >=2026.9.1; no new SDK imports. Release-preparation builds/typechecks target 2026.10.33 and 2026.11.33. Earlier plugin-only isolated gateway tests are separate evidence, not rerun by this release preparation.
+
 ## 0.7.7 (2026-11-11)
 
 - **Voice notes playable in Threema Desktop/Web:** audio that is not already AAC/M4A/OGG (e.g. MP3 from ElevenLabs TTS) is transcoded to AAC/M4A (64 kbit/s mono, `audio/mp4`, `voice.m4a`) via `ffmpeg` before sending, in both `sendVoiceNote` and `sendFileE2E`. Threema Desktop/Web only play the formats the phone apps record and showed 0:00/0:00 for MP3. If `ffmpeg` is missing or fails, the original file is sent unchanged.

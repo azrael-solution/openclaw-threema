@@ -1,6 +1,6 @@
 {
   "name": "openclaw-threema",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "description": "Threema Gateway channel plugin for OpenClaw",
   "type": "module",
   "main": "dist/index.js",
@@ -46,7 +46,8 @@
     "@types/node": "^22.0.0"
   },
   "files": [
-    "dist/",
+    "dist/index.js",
+    "dist/markdown-to-threema.js",
     "index.ts",
     "openclaw.plugin.json",
     "README.md",
